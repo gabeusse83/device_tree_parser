@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 fn load_qemu_dtb() -> Vec<u8> {
     // In a real test environment, this would load from the filesystem
     // For now, we'll include the DTB data directly
-    include_bytes!("../test-data/virt.dtb").to_vec()
+    include_bytes!("../test-data/virt-reordered.dtb").to_vec()
 }
 
 #[cfg(test)]

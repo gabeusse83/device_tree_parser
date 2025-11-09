@@ -3,10 +3,29 @@
 
 use super::error::DtbError;
 use super::tokens::DtbToken;
+use alloc::format;
 use alloc::{vec, vec::Vec};
 use core::convert::TryFrom;
 use core::fmt::{self, Display, Formatter};
 use core::ops::Index;
+
+/// Ranges are encoded as child-bus-address, parent-bus-address, length
+/// triples. The actual value depends on the #address-cells property, so
+/// we store the values in the biggest possible type
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeDescriptor {
+    pub child_bus_address: u128,
+    pub parent_bus_address: u128,
+    pub length: u128,
+}
+
+// Encode a register for a periptheral. The actual value depends on the #address-cells property, so
+/// we store the values in the biggest possible type
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegisterDescriptor {
+    pub address: u128,
+    pub length: u128,
+}
 
 /// Strongly-typed property values in device trees.
 ///
@@ -63,6 +82,16 @@ pub enum PropertyValue<'a> {
     ///
     /// Use `Vec::<u64>::try_from()` for ergonomic access.
     U64Array(&'a [u8]),
+    /// A phandle value is a way to reference another node in the devicetree.
+    // Any node that can be referenced defines a phandle property with a unique <u32> value.
+    // That number is used for the value of properties with a phandle value type.
+    Phandle(u32),
+    /// Address, length pairs used by the standard "reg" property. The actual
+    /// value depends on the #address-cells property, so we store the values in
+    /// the biggest possible type
+    Registers(Vec<RegisterDescriptor>),
+    /// Ranges are described as triples
+    Ranges(Vec<RangeDescriptor>),
     /// Raw byte array for binary data.
     ///
     /// Used for MAC addresses, binary blobs, and vendor-specific data.
@@ -1363,6 +1392,35 @@ impl Display for PropertyValue<'_> {
                 }
                 write!(f, "]")
             }
+            PropertyValue::Phandle(val) => write!(f, "0x{val:x}"),
+            PropertyValue::Registers(regs) => {
+                write!(f, "[")?;
+                for (i, register) in regs.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(
+                        f,
+                        "(address: 0x{:x}, length: 0x{:x})",
+                        register.address, register.length
+                    )?;
+                }
+                write!(f, "]")
+            }
+            PropertyValue::Ranges(ranges) => {
+                write!(f, "[")?;
+                for (i, range) in ranges.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(
+                        f,
+                        "(child_bus_address: 0x{:x}, parent_bus_address: 0x{:x}, length: 0x{:x})",
+                        range.child_bus_address, range.parent_bus_address, range.length
+                    )?;
+                }
+                write!(f, "]")
+            }
         }
     }
 }
@@ -1637,6 +1695,10 @@ pub fn parse_node_name(input: &[u8]) -> Result<(&[u8], &str), DtbError> {
 pub fn parse_property_data<'a>(
     input: &'a [u8],
     strings_block: &'a [u8],
+    parent_address_cells: u32,
+    parent_size_cells: u32,
+    address_cells: u32,
+    size_cells: u32,
 ) -> Result<(&'a [u8], Property<'a>), DtbError> {
     if input.len() < 8 {
         return Err(DtbError::MalformedHeader);
@@ -1666,7 +1728,14 @@ pub fn parse_property_data<'a>(
     let name = resolve_property_name(strings_block, name_offset)?;
 
     // Parse property value based on data
-    let value = parse_property_value(prop_data);
+    let value = parse_property_value(
+        name,
+        prop_data,
+        parent_address_cells,
+        parent_size_cells,
+        address_cells,
+        size_cells,
+    )?;
 
     let property = Property { name, value };
     Ok((next_input, property))
@@ -1684,42 +1753,211 @@ fn resolve_property_name(strings_block: &[u8], offset: usize) -> Result<&str, Dt
 }
 
 /// Parse property value from raw bytes
-fn parse_property_value(data: &[u8]) -> PropertyValue<'_> {
-    if data.is_empty() {
-        return PropertyValue::Empty;
-    }
-
-    // Try to parse as string(s) first
-    if let Ok(string_value) = parse_as_strings(data) {
-        return string_value;
-    }
-
-    // Try to parse as u32 array
-    if data.len() % 4 == 0 && !data.is_empty() {
-        // For single u32 value, parse it directly
-        if data.len() == 4 {
-            let value = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-            return PropertyValue::U32(value);
+fn parse_property_value<'a>(
+    name: &str,
+    data: &'a [u8],
+    parent_address_cells: u32,
+    parent_size_cells: u32,
+    address_cells: u32,
+    size_cells: u32,
+) -> Result<PropertyValue<'a>, DtbError> {
+    // String and string lists
+    if ["compatible", "model", "status", "name", "device_type"].contains(&name) {
+        if let Ok(string_value) = parse_as_strings(data) {
+            return Ok(string_value);
         }
-        // Store raw bytes for arrays
-        return PropertyValue::U32Array(data);
+        return Err(DtbError::InvalidPropertyValue(format!(
+            "Cannot parse '{name}' as string"
+        )));
     }
 
-    // Try to parse as u64 array
-    if data.len() % 8 == 0 && !data.is_empty() {
-        // For single u64 value, parse it directly
-        if data.len() == 8 {
-            let value = u64::from_be_bytes([
-                data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-            ]);
-            return PropertyValue::U64(value);
+    // U32 values
+    if [
+        "phandle",
+        "#address-cells",
+        "#size-cells",
+        "#interrupt-cells",
+        "virtual_reg",
+    ]
+    .contains(&name)
+    {
+        if data.len() != 4 {
+            return Err(DtbError::InvalidPropertyValue(format!(
+                "Invalid length '{}' for U32 property {name}",
+                data.len()
+            )));
         }
-        // Store raw bytes for arrays
-        return PropertyValue::U64Array(data);
+        return Ok(PropertyValue::U32(u32::from_be_bytes([
+            data[0], data[1], data[2], data[3],
+        ])));
     }
 
-    // Fall back to raw bytes
-    PropertyValue::Bytes(data)
+    // Parse properties that are encoded as <address, length> pairs
+    if ["reg"].contains(&name) {
+        return parse_as_registers(data, parent_address_cells, parent_size_cells).map_err(|err| {
+            return DtbError::InvalidPropertyValue(format!(
+                "Error while parsing '{name}' -> {err}"
+            ));
+        });
+    }
+
+    // Ranges interpreted as triples
+    if ["ranges", "dma-ranges"].contains(&name) {
+        return parse_as_range_triples(data, parent_address_cells, address_cells, size_cells)
+            .map_err(|err| {
+                return DtbError::InvalidPropertyValue(format!(
+                    "Error while parsing '{name}' -> {err}"
+                ));
+            });
+    }
+
+    // The following properties are booleans, and should not have associated data
+    if ["dma-coherent", "dma-noncoherent", "interrupt-controller"].contains(&name) {
+        if data.len() == 0 {
+            return Ok(PropertyValue::Empty);
+        }
+        return Err(DtbError::InvalidPropertyValue(format!(
+            "Invalid length '{}' for U32 property {name}",
+            data.len()
+        )));
+    }
+
+    // For the interrupts part of the specification, we return U32 arrays and
+    // leave the interpretation to the consumers of the parsed tree
+    if ["interrupts", "interrupts-extended", "interrupt-map"].contains(&name) {
+        if data.len() % 4 != 0 {
+            return Err(DtbError::InvalidPropertyValue(format!(
+                "Invalid length '{}' for U32Array property {name}",
+                data.len()
+            )));
+        }
+        return Ok(PropertyValue::U32Array(data));
+    }
+
+    if ["interrupt-parent"].contains(&name) {
+        if data.len() != 4 {
+            return Err(DtbError::InvalidPropertyValue(format!(
+                "Invalid length '{}' for Phandle property {name}",
+                data.len()
+            )));
+        }
+        return Ok(PropertyValue::Phandle(u32::from_be_bytes([
+            data[0], data[1], data[2], data[3],
+        ])));
+    }
+
+    // Some properties we do not want to interpret, and leave completely up to
+    // the consumer code: "interrupt-map-mask", "#<specifier>-cells", "<specifier>-map"
+    // "<specifier>-map-mask", "<specifier>-map-pass-thru", and others.
+    Ok(PropertyValue::Bytes(data))
+}
+
+fn read_bytes_as_u128(data: &[u8], byte_count: usize) -> Result<u128, DtbError> {
+    match byte_count {
+        0 => Ok(0),
+        4 => Ok(u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as u128),
+        8 => Ok(u64::from_be_bytes([
+            data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+        ]) as u128),
+        12 => Ok(u128::from_be_bytes([
+            0, 0, 0, 0, data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+            data[8], data[9], data[10], data[11],
+        ])),
+        16 => Ok(u128::from_be_bytes([
+            data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8],
+            data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+        ])),
+        _ => Err(DtbError::InvalidPropertyValue(format!(
+            "Cannot get a u64 from {data:?}, while extracting '{byte_count}'"
+        ))),
+    }
+}
+
+/// Try to parse as an array of (address, length) pairs
+fn parse_as_registers(
+    data: &[u8],
+    parent_address_cells: u32,
+    parent_size_cells: u32,
+) -> Result<PropertyValue<'_>, DtbError> {
+    let pac = if parent_address_cells == 0 {
+        AddressSpec::DEFAULT_ADDRESS_CELLS
+    } else {
+        parent_address_cells
+    };
+    let address_bytes = (pac * 4) as usize;
+    let length_bytes = (parent_size_cells * 4) as usize;
+    if data.len() % (address_bytes + length_bytes) != 0 {
+        return Err(DtbError::InvalidPropertyValue(format!(
+            "Register packet has an incorrect length '{}', given the required \
+            address cells: {parent_address_cells} and size_cells: {parent_size_cells}",
+            data.len()
+        )));
+    }
+
+    let mut registers: Vec<RegisterDescriptor> = Vec::new();
+    for chunk in data.chunks_exact(address_bytes + length_bytes) {
+        let address = &chunk[..address_bytes];
+        let length = &chunk[address_bytes..];
+        registers.push(RegisterDescriptor {
+            address: read_bytes_as_u128(address, address_bytes)?,
+            length: read_bytes_as_u128(length, length_bytes)?,
+        });
+    }
+
+    return Ok(PropertyValue::Registers(registers));
+}
+
+/// Try to parse as an array of triples describing a range
+fn parse_as_range_triples(
+    data: &[u8],
+    parent_address_cells: u32,
+    address_cells: u32,
+    size_cells: u32,
+) -> Result<PropertyValue<'_>, DtbError> {
+    if data.len() == 0 {
+        return Ok(PropertyValue::Empty);
+    }
+
+    let pac = if parent_address_cells == 0 {
+        AddressSpec::DEFAULT_ADDRESS_CELLS
+    } else {
+        parent_address_cells
+    };
+    let cac = if address_cells == 0 {
+        AddressSpec::DEFAULT_ADDRESS_CELLS
+    } else {
+        address_cells
+    };
+    let csc = if size_cells == 0 {
+        AddressSpec::DEFAULT_SIZE_CELLS
+    } else {
+        size_cells
+    };
+    let child_bus_bytes = (cac * 4) as usize;
+    let parent_bus_bytes = (pac * 4) as usize;
+    let length_bytes = (csc * 4) as usize;
+    if data.len() % (child_bus_bytes + parent_bus_bytes + length_bytes) != 0 {
+        return Err(DtbError::InvalidPropertyValue(format!(
+            "Range packet has an incorrect length '{}', given the required \
+            parent address cells: {parent_address_cells}, address cells: \
+            {address_cells} and size_cells: {csc}",
+            data.len()
+        )));
+    }
+
+    let mut ranges: Vec<RangeDescriptor> = Vec::new();
+    for chunk in data.chunks_exact(child_bus_bytes + parent_bus_bytes + length_bytes) {
+        let child_bus_address = &chunk[..child_bus_bytes];
+        let parent_bus_address = &chunk[child_bus_bytes..child_bus_bytes + parent_bus_bytes];
+        let length = &chunk[child_bus_bytes + parent_bus_bytes..];
+        ranges.push(RangeDescriptor {
+            child_bus_address: read_bytes_as_u128(child_bus_address, child_bus_bytes)?,
+            parent_bus_address: read_bytes_as_u128(parent_bus_address, parent_bus_bytes)?,
+            length: read_bytes_as_u128(length, length_bytes)?,
+        });
+    }
+
+    return Ok(PropertyValue::Ranges(ranges));
 }
 
 /// Try to parse data as string or string list
@@ -1860,14 +2098,30 @@ mod tests {
     #[test]
     fn test_parse_property_value_u32() {
         let data = [0x12, 0x34, 0x56, 0x78];
-        let value = parse_property_value(&data);
+        let value = parse_property_value(
+            "phandle",
+            &data,
+            AddressSpec::DEFAULT_ADDRESS_CELLS,
+            AddressSpec::DEFAULT_SIZE_CELLS,
+            AddressSpec::DEFAULT_ADDRESS_CELLS,
+            AddressSpec::DEFAULT_SIZE_CELLS,
+        )
+        .unwrap();
         assert_eq!(value, PropertyValue::U32(0x12345678));
     }
 
     #[test]
     fn test_parse_property_value_string() {
         let data = b"hello\0";
-        let value = parse_property_value(data);
+        let value = parse_property_value(
+            "name",
+            data,
+            AddressSpec::DEFAULT_ADDRESS_CELLS,
+            AddressSpec::DEFAULT_SIZE_CELLS,
+            AddressSpec::DEFAULT_ADDRESS_CELLS,
+            AddressSpec::DEFAULT_SIZE_CELLS,
+        )
+        .unwrap();
         match value {
             PropertyValue::String(s) => assert_eq!(s, "hello"),
             _ => panic!("Expected String value"),
@@ -1877,7 +2131,15 @@ mod tests {
     #[test]
     fn test_parse_property_value_empty() {
         let data = [];
-        let value = parse_property_value(&data);
+        let value = parse_property_value(
+            "dma-coherent",
+            &data,
+            AddressSpec::DEFAULT_ADDRESS_CELLS,
+            AddressSpec::DEFAULT_SIZE_CELLS,
+            AddressSpec::DEFAULT_ADDRESS_CELLS,
+            AddressSpec::DEFAULT_SIZE_CELLS,
+        )
+        .unwrap();
         assert_eq!(value, PropertyValue::Empty);
     }
 

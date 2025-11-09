@@ -1,11 +1,13 @@
 // ABOUTME: Core DTB parser implementation using nom combinators
 // ABOUTME: Provides the main DeviceTreeParser struct and parsing logic
 
+use crate::Property;
+
 use super::error::DtbError;
 use super::header::DtbHeader;
 use super::memory::MemoryReservation;
 use super::tokens::DtbToken;
-use super::tree::{DeviceTreeNode, parse_node_name, parse_property_data};
+use super::tree::{AddressSpec, DeviceTreeNode, parse_node_name, parse_property_data};
 use alloc::vec::Vec;
 
 /// High-performance Device Tree Blob (DTB) parser with zero-copy parsing.
@@ -639,6 +641,24 @@ impl<'a> DeviceTreeParser<'a> {
     }
 }
 
+fn get_addr_size_cells(addr_size_cells_stack: &mut Vec<(u32, u32)>, parent: bool) -> (u32, u32) {
+    assert!(addr_size_cells_stack.len() >= 2);
+    addr_size_cells_stack[addr_size_cells_stack.len() - if parent { 2 } else { 1 }]
+}
+
+fn update_addr_size_cells(
+    property: &Property,
+    addr_size_cells_stack: &mut Vec<(u32, u32)>,
+) -> Result<(), DtbError> {
+    if property.name == "#address-cells" {
+        addr_size_cells_stack.last_mut().unwrap().0 = u32::try_from(&property.value)?;
+    }
+    if property.name == "#size-cells" {
+        addr_size_cells_stack.last_mut().unwrap().1 = u32::try_from(&property.value)?;
+    }
+    Ok(())
+}
+
 /// Parse device tree structure using an iterative approach with a stack
 fn parse_device_tree_iterative<'a>(
     mut input: &'a [u8],
@@ -648,7 +668,7 @@ fn parse_device_tree_iterative<'a>(
 
     // Stack to keep track of node hierarchy
     let mut node_stack: Vec<DeviceTreeNode<'a>> = Vec::new();
-
+    let mut addr_size_cells_stack: Vec<(u32, u32)> = alloc::vec![(0, 0)];
     loop {
         let (remaining, token) = DtbToken::parse(input)?;
         input = remaining;
@@ -661,21 +681,39 @@ fn parse_device_tree_iterative<'a>(
 
                 // Create new node and push to stack
                 let node = DeviceTreeNode::new(name);
+                addr_size_cells_stack.push((0, 0));
                 node_stack.push(node);
             }
             DtbToken::Property => {
+                let (parent_address_cells, parent_size_cells) =
+                    get_addr_size_cells(&mut addr_size_cells_stack, true);
+                let (curr_addr_cells, curr_size_cells) =
+                    get_addr_size_cells(&mut addr_size_cells_stack, false);
+
                 // Parse property and add to current node
-                let (remaining, property) = parse_property_data(input, strings_block)?;
+                let (remaining, property) = parse_property_data(
+                    input,
+                    strings_block,
+                    parent_address_cells,
+                    parent_size_cells,
+                    curr_addr_cells,
+                    curr_size_cells,
+                )?;
                 input = remaining;
 
                 // Add property to the current (top) node
                 if let Some(current_node) = node_stack.last_mut() {
+                    update_addr_size_cells(&property, &mut addr_size_cells_stack)?;
                     current_node.add_property(property);
                 } else {
                     return Err(DtbError::InvalidToken);
                 }
             }
             DtbToken::EndNode => {
+                // Cannot be empty because we insert an element before the root node
+                addr_size_cells_stack.pop();
+                assert!(!addr_size_cells_stack.is_empty());
+
                 // Pop the completed node from stack
                 if let Some(completed_node) = node_stack.pop() {
                     if node_stack.is_empty() {

@@ -3,6 +3,8 @@
 
 use core::fmt;
 
+use alloc::string::String;
+
 /// Comprehensive error type for Device Tree Blob parsing operations.
 ///
 /// Covers all possible failures during DTB parsing, from file format issues
@@ -103,6 +105,9 @@ pub enum DtbError {
     /// Occurs when multi-level address translation exceeds the maximum
     /// allowed recursion depth, preventing potential stack overflow.
     MaxTranslationDepthExceeded,
+
+    /// Error parsing the value for a property
+    InvalidPropertyValue(String),
 }
 
 impl fmt::Display for DtbError {
@@ -129,6 +134,9 @@ impl fmt::Display for DtbError {
             }
             DtbError::MaxTranslationDepthExceeded => {
                 write!(f, "Maximum translation depth exceeded")
+            }
+            DtbError::InvalidPropertyValue(error) => {
+                write!(f, "Error parsing property value {error}")
             }
         }
     }
